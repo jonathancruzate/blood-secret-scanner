@@ -1,0 +1,19 @@
+# Generated benchmark corpus (regenerate with benchmark/gen_corpus.py)
+benchmark/corpus/
+
+# Built binaries
+/scanner
+/blood-secret-scanner
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# Blood store and build state
+.blood/
+*.db
+*.sqlite
+*.sqlite3

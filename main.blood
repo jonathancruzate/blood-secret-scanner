@@ -1,0 +1,196 @@
+namespace blood_secret_scanner
+
+// Secret scanner pilot: reports only path:line:pattern_name, never the matched value.
+// Matching is substring / prefix based (Blood std has no regex).
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+// Case-insensitive substring check; needle must already be lowercase ASCII.
+priv fn contains_ci(line: str, needle: str) -> bool {
+    let n = line.len()
+    let m = needle.len()
+    if m == 0 { return true }
+    if m > n { return false }
+    loop (i: u64 = 0) {
+        if i + m > n { break false }
+        let ok = true
+        for j in 0..m {
+            if lower_byte(line.byte(i + j)) != needle.byte(j) { ok = false }
+        }
+        if ok { break true }
+        continue(i + 1)
+    }
+}
+
+// True when prefix occurs at the start of the line or right after a non-alphanumeric byte.
+priv fn contains_token_prefix(line: str, prefix: str) -> bool {
+    let n = line.len()
+    let m = prefix.len()
+    if m > n { return false }
+    loop (i: u64 = 0) {
+        if i + m > n { break false }
+        let ok = true
+        for j in 0..m {
+            if line.byte(i + j) != prefix.byte(j) { ok = false }
+        }
+        if ok {
+            if i == 0 { break true }
+            let prev = line.byte(i - 1)
+            let alnum = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9')
+            if !alnum { break true }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn has_generic_assignment(line: str) -> bool {
+    if !line.contains("=") && !line.contains(":") { return false }
+    contains_ci(line, "password") || contains_ci(line, "passwd") || contains_ci(line, "api_key") || contains_ci(line, "apikey") || contains_ci(line, "api-key") || contains_ci(line, "secret") || contains_ci(line, "access_token") || contains_ci(line, "auth_token")
+}
+
+/// All pattern names matching one line, in a fixed order, each at most once.
+pub fn scan_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if line.contains("AKIA") { out.push("aws_access_key") }
+    if line.contains("ghp_") || line.contains("gho_") || line.contains("ghu_") || line.contains("ghs_") || line.contains("ghr_") || line.contains("github_pat_") { out.push("github_token") }
+    if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") { out.push("private_key_header") }
+    if contains_token_prefix(line, "sk-") { out.push("openai_style_key") }
+    if line.contains("xoxb-") || line.contains("xoxa-") || line.contains("xoxp-") || line.contains("xoxr-") || line.contains("xoxs-") { out.push("slack_token") }
+    if line.contains("AIza") { out.push("google_api_key") }
+    if contains_token_prefix(line, "eyJ") && line.contains(".") { out.push("jwt") }
+    if has_generic_assignment(line) { out.push("generic_assignment") }
+    out
+}
+
+/// Report lines for a whole text blob: one "path:line:pattern_name" per finding.
+pub fn scan_text(path: str, text: str) -> str {
+    let report = ""
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let names = scan_line(lines[i])
+        for name in names {
+            report.push("$path:${i + 1}:$name\n")
+        }
+    }
+    report
+}
+
+priv fn looks_binary(bytes: [u8]) -> bool {
+    let cap = if bytes.len() > 8192 { 8192 } else { bytes.len() }
+    for i in 0..cap {
+        if bytes[i] == 0 { return true }
+    }
+    false
+}
+
+/// Recursively collect regular files under dir (symlinks and other kinds are skipped).
+pub fn collect_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            collect_files(path, mut out)?
+        } else if e.kind is .File {
+            out.push(path)
+        }
+    }
+}
+
+priv fn file_report(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return "" }
+    // Size cap: skip files over 1 MiB.
+    if st.len > 1000000 { return "" }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    if looks_binary(bytes.view_of()) { return "" }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return "" }
+    scan_text(path, text)
+}
+
+/// Scan a file or a directory tree and return the full report text.
+pub fn scan_path(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(root)?
+    let report = ""
+    if st.kind is .Dir {
+        let files: Vec<str> = []
+        collect_files(root, mut files)?
+        for f in files {
+            report.push(file_report(f))
+        }
+        report
+    } else {
+        report.push(file_report(root))
+        report
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        let a = std.os.args()
+        if a.len() == 0 {
+            std.sys.Stdio.write_out("usage: blood-secret-scanner <dir-or-file>\n")?
+            1
+        } else {
+            std.sys.Stdio.write_out(scan_path(a[0])?)?
+            0
+        }
+    } catch {
+        std.sys.IoError { .. } => 1,
+    }
+}
+
+test "flags each pattern type" {
+    assert scan_line("key = AKIA0000EXAMPLE000 end").contains("aws_access_key")
+    assert scan_line("token ghp_0000EXAMPLE000000000").contains("github_token")
+    assert scan_line("token github_pat_0000EXAMPLE").contains("github_token")
+    assert scan_line("-----BEGIN PRIVATE KEY-----").contains("private_key_header")
+    assert scan_line("k = \"sk-0000EXAMPLE0000\"").contains("openai_style_key")
+    assert scan_line("t = xoxb-0000-EXAMPLE-0000").contains("slack_token")
+    assert scan_line("g = AIza0000EXAMPLE0000").contains("google_api_key")
+    assert scan_line("h = eyJ0000EXAMPLE.eyJ0000EXAMPLE.sig00").contains("jwt")
+    assert scan_line("password = \"hunter2-example\"").contains("generic_assignment")
+    assert scan_line("API_KEY: abcdef-example").contains("generic_assignment")
+    assert scan_line("my_secret = \"abcdef-example\"").contains("generic_assignment")
+}
+
+test "clean lines are not flagged" {
+    assert scan_line("The quick brown fox jumps over the lazy dog.").is_empty()
+    assert scan_line("let total = price * count + shipping").is_empty()
+    assert scan_line("Contact us at hello@example.com for details.").is_empty()
+    assert scan_line("fn page_count(rows: u64) -> u64 { (rows + 24) / 25 }").is_empty()
+    assert scan_line("This paragraph talks about passwords in general terms.").is_empty()
+    assert scan_line("Use the keyboard shortcut to copy the token bucket diagram.").is_empty()
+}
+
+test "report contains pattern name and never the secret body" {
+    let body = "AKIA0000EXAMPLE000"
+    let report = scan_text("sample.txt", "clean line\nkey = $body\n")
+    assert report == "sample.txt:2:aws_access_key\n"
+    assert report.contains("aws_access_key")
+    assert !report.contains(body)
+    assert !report.contains("0000EXAMPLE")
+}
+
+test "scan_path scans a single file in memory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.txt", b"clean\nkey = AKIA0000EXAMPLE000\n")?
+        let report = scan_path("/a.txt")?
+        assert report == "/a.txt:2:aws_access_key\n"
+        assert !report.contains("0000EXAMPLE")
+    }
+}
+
+test "planted pattern is always flagged" (seed: u64, mut random: std.Tape) {
+    let prefixes: Vec<str> = ["AKIA", "ghp_", "xoxb-", "AIza", "sk-"]
+    let pick = random.pick(5)
+    let pad = random.pick(40)
+    let line = "x"
+    for _ in 0..pad {
+        line.push("a")
+    }
+    line.push(" ")
+    line.push(prefixes[pick])
+    line.push("0000EXAMPLE")
+    assert !scan_line(line).is_empty()
+}
